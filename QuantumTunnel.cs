@@ -2,6 +2,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using CommandLine;
 
 namespace QuantumTunnel
@@ -35,50 +36,109 @@ namespace QuantumTunnel
 
         /// <summary>
         /// Reads from opened DeviceHandle until EOF is signalled.
+        /// Data is written to "outputFile.part" first and only renamed to outputFile once the
+        /// whole read succeeded, so a failed dump never replaces an existing file.
         /// </summary>
         /// <param name="devicePath">Full device path (e.g. \\.\Xvuc\FlashFs\filename.bin)</param>
         /// <param name="outputFile">Filepath to save the file.</param>
         /// <returns>Zero on success, Non-Zero on failure</returns>
         public static int ReadInternal(string devicePath, string outputFile)
         {
-            IntPtr pHandle = KernelBase.CreateFile(devicePath, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite, IntPtr.Zero, System.IO.FileMode.Open, System.IO.FileAttributes.Normal, IntPtr.Zero);
-            if (pHandle == IntPtr.Zero)
+            using SafeFileHandle handle = KernelBase.CreateFile(devicePath, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite, IntPtr.Zero, System.IO.FileMode.Open, System.IO.FileAttributes.Normal, IntPtr.Zero);
+            if (handle.IsInvalid)
             {
-                Console.WriteLine("Failed to get handle to {0}", devicePath);
+                int openError = Marshal.GetLastWin32Error();
+                Console.WriteLine("Failed to get handle to {0}, error: {1}", devicePath, DescribeError(openError));
                 return -3;
             }
 
-            bool success = false;
-            uint numBytesRead = 0;
+            string partFile = outputFile + ".part";
             ulong bytesReadTotal = 0;
-            byte[] buf = new byte[1024 * 1024]; // 1kb
+            bool readFailed = false;
+            int readError = 0;
+            byte[] buf = new byte[1024 * 1024]; // 1 MB
 
-            using (FileStream fsOutputFile = new FileStream(outputFile, FileMode.Create, FileAccess.Write))
+            try
             {
-                do
+                using (FileStream fsOutputFile = new FileStream(partFile, FileMode.Create, FileAccess.Write))
                 {
-                    success = KernelBase.ReadFile(pHandle, buf, (uint)buf.Length, out numBytesRead, IntPtr.Zero);
-                    if (!success && bytesReadTotal == 0 && numBytesRead == 0)
+                    while (true)
                     {
-                        Console.WriteLine("Failed to ReadFile {0}, error: 0x{1:X}", devicePath, KernelBase.GetLastError());
-                        KernelBase.CloseHandle(pHandle);
-                        return -4;
+                        bool success = KernelBase.ReadFile(handle, buf, (uint)buf.Length, out uint numBytesRead, IntPtr.Zero);
+                        if (!success)
+                        {
+                            readError = Marshal.GetLastWin32Error();
+                            readFailed = readError != KernelBase.ERROR_HANDLE_EOF;
+                            break;
+                        }
+                        if (numBytesRead == 0)
+                        {
+                            break;
+                        }
+                        fsOutputFile.Write(buf, 0, (int)numBytesRead);
+                        bytesReadTotal += numBytesRead;
                     }
-                    fsOutputFile.Write(buf, 0, (int)numBytesRead);
-                    bytesReadTotal += numBytesRead;
                 }
-                while (numBytesRead > 0);
+
+                if (readFailed)
+                {
+                    Console.WriteLine("Failed to ReadFile {0} at offset 0x{1:X}, error: {2}", devicePath, bytesReadTotal, DescribeError(readError));
+                    if (bytesReadTotal == 0)
+                    {
+                        File.Delete(partFile);
+                    }
+                    else
+                    {
+                        Console.WriteLine("Dump is INCOMPLETE, the {0} bytes read so far were kept in {1}", bytesReadTotal, partFile);
+                    }
+                    return -4;
+                }
+
+                File.Move(partFile, outputFile, overwrite: true);
             }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+            {
+                Console.WriteLine("Failed to write {0}: {1}", outputFile, ex.Message);
+                if (bytesReadTotal > 0)
+                {
+                    Console.WriteLine("Data read so far ({0} bytes) may be left in {1}", bytesReadTotal, partFile);
+                }
+                return -5;
+            }
+
             Console.WriteLine("Read {0} bytes", bytesReadTotal);
-            KernelBase.CloseHandle(pHandle);
             return 0;
+        }
+
+        /// <summary>
+        /// Formats a Win32 error code, with a hint for the ones commonly hit when dumping flash.
+        /// </summary>
+        /// <param name="error">Win32 error code</param>
+        /// <returns>Printable description</returns>
+        private static string DescribeError(int error)
+        {
+            string hint = error switch
+            {
+                KernelBase.ERROR_FILE_NOT_FOUND => " (file not found)",
+                KernelBase.ERROR_PATH_NOT_FOUND => " (path not found, is this running on SystemOS?)",
+                KernelBase.ERROR_ACCESS_DENIED => " (access denied, is the shell elevated to SYSTEM?)",
+                KernelBase.ERROR_SHARING_VIOLATION => " (file is mounted or otherwise in use)",
+                _ => ""
+            };
+            return String.Format("0x{0:X}{1}", error, hint);
         }
     }
 
     internal static class KernelBase
     {
+        public const int ERROR_FILE_NOT_FOUND = 2;
+        public const int ERROR_PATH_NOT_FOUND = 3;
+        public const int ERROR_ACCESS_DENIED = 5;
+        public const int ERROR_SHARING_VIOLATION = 32;
+        public const int ERROR_HANDLE_EOF = 38;
+
         [DllImport("kernelbase.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        public static extern IntPtr CreateFile(
+        public static extern SafeFileHandle CreateFile(
         [MarshalAs(UnmanagedType.LPWStr)] string filename,
         [MarshalAs(UnmanagedType.U4)] FileAccess access,
         [MarshalAs(UnmanagedType.U4)] FileShare share,
@@ -88,15 +148,8 @@ namespace QuantumTunnel
         IntPtr templateFile);
 
         [DllImport("kernelbase.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool CloseHandle(IntPtr hObject);
-
-        [DllImport("kernelbase.dll", SetLastError = true)]
-        public static extern bool ReadFile(IntPtr hFile, [Out] byte[] lpBuffer,
+        public static extern bool ReadFile(SafeFileHandle hFile, [Out] byte[] lpBuffer,
             uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-        [DllImport("kernelbase.dll")]
-        public static extern uint GetLastError();
     }
 
     class CommandLineOptions
@@ -123,7 +176,12 @@ namespace QuantumTunnel
             var exitCode = Parser.Default.ParseArguments<CommandLineOptions>(args)
                 .MapResult(
                     (CommandLineOptions opts) => {
-                        if (!String.IsNullOrEmpty(opts.TargetFile))
+                        if (!String.IsNullOrEmpty(opts.TargetFile) && opts.DoRawdump)
+                        {
+                            Console.WriteLine("Error: Provide either a filename or the rawdump flag, not both!");
+                            return -2;
+                        }
+                        else if (!String.IsNullOrEmpty(opts.TargetFile))
                         {
                             return Flash.ReadFlashFsFile(opts.TargetFile, opts.OutputFile ?? opts.TargetFile);
                         }
@@ -137,7 +195,11 @@ namespace QuantumTunnel
                             return -2;
                         }
                     },
-                    _ => {
+                    errors => {
+                        if (errors.IsHelp() || errors.IsVersion())
+                        {
+                            return 0;
+                        }
                         Console.WriteLine("Error parsing arguments! Use --help!");
                         return -1;
                     });
